@@ -43,12 +43,16 @@ class BenchmarkRunner:
         chat_provider: Optional[BaseChatProvider] = None,
         chat_manager: Optional[ChatManager] = None,
         top_k: int = 5,
+        chunk_store: Optional[Any] = None,
+        expand_context: bool = True,
     ) -> None:
         self.retriever = retriever
-        self.context_manager = context_manager or ContextManager()
+        self.context_manager = context_manager or ContextManager(chunk_store=chunk_store)
         self.chat_provider = chat_provider or ExtractiveChatProvider()
         self.chat_manager = chat_manager
         self.top_k = top_k
+        self.chunk_store = chunk_store
+        self.expand_context = expand_context
 
     def run_benchmark(
         self,
@@ -99,14 +103,24 @@ class BenchmarkRunner:
                     errors.append(f"Retrieval error: {str(e)}")
 
             # 2. Execute Context Assembly Stage
+            assembled_tokens = 0
+            expansion_applied = 0.0
             if retrieved_chunks_raw:
                 try:
                     assembled = self.context_manager.assemble_context(
                         retrieved_items=retrieved_chunks_raw,
                         tenant_id=sample.tenant_id,
+                        expand_context=self.expand_context,
+                        chunk_store=self.chunk_store,
                     )
                     retrieved_context_text = assembled.context_text
                     available_citations_count = len(assembled.citations)
+                    assembled_tokens = int(assembled.token_count or 0)
+                    if assembled.expansion_diagnostics and (
+                        assembled.expansion_diagnostics.expanded_chunk_count
+                        > assembled.expansion_diagnostics.initial_chunk_count
+                    ):
+                        expansion_applied = 1.0
 
                     # 3. Execute Answer Generation Stage
                     ans_text, usage = self.chat_provider.generate_response(
@@ -129,6 +143,8 @@ class BenchmarkRunner:
                 retrieved_context_text=retrieved_context_text,
                 expected_passages=sample.expected_passages,
             )
+            retrieval_metrics["context_token_count"] = float(assembled_tokens)
+            retrieval_metrics["context_expansion_success_rate"] = expansion_applied
 
             answer_metrics = compute_all_answer_metrics(
                 query=sample.query,
@@ -136,6 +152,9 @@ class BenchmarkRunner:
                 retrieved_context=retrieved_context_text,
                 ground_truth_answer=sample.ground_truth_answer,
             )
+            if (sample.metadata or {}).get("expected_abstain") is True:
+                abstained = "insufficient evidence" in (generated_answer or "").lower()
+                answer_metrics["abstention_accuracy"] = 1.0 if abstained else 0.0
 
             citation_metrics = compute_all_citation_metrics(
                 generated_answer=generated_answer,

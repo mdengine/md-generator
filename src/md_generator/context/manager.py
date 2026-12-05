@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 from md_generator.adapters.langchain.context import PromptContextBuilder
 from md_generator.context.citation import Citation, CitationManager
-from md_generator.context.expander import ContextExpander, ContextExpanderConfig
+from md_generator.context.expander import ContextExpander, ContextExpanderConfig, ContextExpansionDiagnostics
 from md_generator.context.validator import EvidenceValidationResult, EvidenceValidator
 from md_generator.graph.exceptions import TenantBoundaryError
 from md_generator.graph.hybrid.context import GraphContextAdapter
@@ -74,16 +74,30 @@ def to_document_like(item: Any, sanitize: bool = True) -> _ContextDocument:
         raw_content = item.sanitized_content or ""
         metadata["chunk_id"] = item.chunk_id
         metadata["document_id"] = item.document_id
-        metadata["score"] = 1.0
+        exp_score = getattr(item, "_expanded_score", None)
+        metadata["score"] = float(exp_score) if exp_score is not None else 1.0
 
         if item.metadata:
             metadata["source_uri"] = item.metadata.source_uri
             metadata["source_path"] = item.metadata.source_path
             metadata["security_classification"] = item.metadata.security_classification
+            for mkey in (
+                "document_title", "filename", "document_version", "tenant_id",
+                "acl", "section_title", "section_path", "heading_level",
+                "table_id", "figure_id", "caption", "chunk_type", "semantic_key",
+            ):
+                mval = getattr(item.metadata, mkey, None)
+                if mval not in (None, "", []):
+                    metadata[mkey] = mval
 
         if item.lineage:
             if item.lineage.parent_chunk_id:
                 metadata["parent_chunk_id"] = item.lineage.parent_chunk_id
+            if getattr(item.lineage, "previous_chunk_id", None):
+                metadata["previous_chunk_id"] = item.lineage.previous_chunk_id
+            if getattr(item.lineage, "next_chunk_id", None):
+                metadata["next_chunk_id"] = item.lineage.next_chunk_id
+            metadata["sequence_index"] = getattr(item.lineage, "sequence_index", 0)
             if item.lineage.location:
                 loc = item.lineage.location
                 metadata["source_location"] = loc.to_dict()
@@ -131,7 +145,11 @@ def to_document_like(item: Any, sanitize: bool = True) -> _ContextDocument:
         metadata = dict(item.get("metadata") or {})
         for k in (
             "chunk_id", "document_id", "score", "tenant_id", "parent_chunk_id",
-            "source_location", "page", "slide", "section", "source_path", "source_uri"
+            "previous_chunk_id", "next_chunk_id", "sequence_index",
+            "source_location", "page", "slide", "section", "sheet", "cell",
+            "source_path", "source_uri", "document_title", "document_version",
+            "section_title", "section_path", "table_id", "figure_id", "caption",
+            "chunk_type", "semantic_key", "acl",
         ):
             if k in item and k not in metadata:
                 metadata[k] = item[k]
@@ -160,6 +178,7 @@ class AssembledContext:
     has_graph_context: bool = False
     is_truncated: bool = False
     references_text: str = ""
+    expansion_diagnostics: Optional[ContextExpansionDiagnostics] = None
 
 
 class ContextManager:
@@ -175,6 +194,8 @@ class ContextManager:
         max_tokens: int = 4000,
         sanitize_untrusted: bool = True,
         include_citations: bool = True,
+        chunk_store: Optional[Any] = None,
+        reserved_tokens: int = 0,
     ) -> None:
         self.context_builder = context_builder or PromptContextBuilder(
             max_tokens=max_tokens,
@@ -183,7 +204,7 @@ class ContextManager:
         self.graph_adapter = graph_adapter or GraphContextAdapter(
             context_builder=self.context_builder,
         )
-        self.expander = expander or ContextExpander()
+        self.expander = expander or ContextExpander(chunk_store=chunk_store)
         self.citation_manager = citation_manager or CitationManager()
         self.validator = validator or EvidenceValidator(
             citation_manager=self.citation_manager,
@@ -191,6 +212,8 @@ class ContextManager:
         self.max_tokens = max_tokens
         self.sanitize_untrusted = sanitize_untrusted
         self.include_citations = include_citations
+        self.chunk_store = chunk_store
+        self.reserved_tokens = max(0, int(reserved_tokens))
 
     def assemble_context(
         self,
@@ -202,10 +225,15 @@ class ContextManager:
         expand_context: bool = True,
         chunk_store: Optional[Any] = None,
         append_references: bool = False,
+        allowed_acls: Optional[Set[str]] = None,
+        reserved_tokens: Optional[int] = None,
     ) -> AssembledContext:
         """Assembles deterministic, token-budgeted prompt context from retrieval candidates."""
         clean_tenant = _validate_tenant_id(tenant_id, "ContextManager.tenant_id")
         effective_max_tokens = max_tokens or self.max_tokens
+        effective_reserved = self.reserved_tokens if reserved_tokens is None else max(0, int(reserved_tokens))
+        effective_budget = max(1, effective_max_tokens - effective_reserved)
+        active_store = chunk_store if chunk_store is not None else self.chunk_store
 
         # Step 1: Multi-tenant boundary validation
         for item in retrieved_items:
@@ -244,6 +272,16 @@ class ContextManager:
             if allowed_document_ids is not None and doc_id:
                 if str(doc_id) not in allowed_document_ids:
                     continue
+            if allowed_acls is not None:
+                raw_acl = None
+                if hasattr(item, "metadata") and isinstance(item.metadata, dict):
+                    raw_acl = item.metadata.get("acl")
+                elif hasattr(item, "metadata") and getattr(item.metadata, "acl", None) is not None:
+                    raw_acl = getattr(item.metadata, "acl")
+                elif isinstance(item, dict):
+                    raw_acl = item.get("acl") or (item.get("metadata") or {}).get("acl")
+                if raw_acl and not set(str(x) for x in raw_acl).intersection(allowed_acls):
+                    continue
             filtered_items.append(item)
 
         # Empty candidate handling
@@ -260,10 +298,20 @@ class ContextManager:
                 is_truncated=False,
             )
 
-        # Step 3: Context expansion (Small-to-Big)
+        # Step 3: Context expansion (Budget-aware, Tenant & ACL validated)
         working_items = filtered_items
+        expansion_diag: Optional[ContextExpansionDiagnostics] = None
         if expand_context and self.expander:
-            working_items = self.expander.expand(working_items, chunk_store=chunk_store)
+            working_items = self.expander.expand(
+                filtered_items,
+                chunk_store=active_store,
+                tenant_id=clean_tenant,
+                allowed_document_ids=allowed_document_ids,
+                allowed_acls=allowed_acls,
+                token_budget=effective_budget,
+                token_estimator=self.context_builder._safe_estimate_tokens,
+            )
+            expansion_diag = self.expander.last_diagnostics
 
         # Step 4: Convert to standardized document-like objects
         doc_items = [
@@ -278,9 +326,13 @@ class ContextManager:
             doc_items = self.graph_adapter.augment_documents(doc_items, subgraph=subgraph)
             has_graph = True
 
-        # Step 6: Deduplication & 6-level deterministic ordering
+        # Step 6: Deduplication, conservative source-span trimming & 6-level deterministic ordering
+        pre_dedup_len = len(doc_items)
         deduped = self.context_builder.deduplicate_documents(doc_items)
         ordered = self.context_builder.order_documents(deduped)
+        ordered, span_deduped_count = self.context_builder.deduplicate_source_spans(ordered)
+        if expansion_diag is not None:
+            expansion_diag.deduplicated_chunks += max(0, pre_dedup_len - len(deduped)) + span_deduped_count
 
         # Step 7: Token budgeting
         accumulated_sections: List[str] = []
@@ -302,7 +354,7 @@ class ContextManager:
 
             section_tokens = self.context_builder._safe_estimate_tokens(section_str)
 
-            if current_tokens + section_tokens <= effective_max_tokens:
+            if current_tokens + section_tokens <= effective_budget:
                 accumulated_sections.append(section_str)
                 included_chunks.append(getattr(doc, "original_item", doc))
                 current_tokens += section_tokens
@@ -311,6 +363,13 @@ class ContextManager:
                 is_truncated = True
 
         context_text = "\n\n".join(accumulated_sections)
+
+        if expansion_diag is not None:
+            expansion_diag.token_budget_after = current_tokens
+            expansion_diag.final_chunk_ids = [
+                str(getattr(ch, "chunk_id", None) or (ch.get("chunk_id") if isinstance(ch, dict) else ""))
+                for ch in included_chunks
+            ]
 
         # Step 8: Build citations for included chunks
         citations = [
@@ -337,6 +396,7 @@ class ContextManager:
             has_graph_context=has_graph,
             is_truncated=is_truncated,
             references_text=references_text,
+            expansion_diagnostics=expansion_diag,
         )
 
     def validate_evidence(

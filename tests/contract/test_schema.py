@@ -234,3 +234,39 @@ def test_base_import_isolation():
     from md_generator.semantic.model import SCHEMA_VERSION, SemanticDocument
     assert md_generator.__version__ == "0.15.0"
     assert SCHEMA_VERSION == "1.0"
+
+
+def test_chunk_lineage_prev_next_validation_and_compat():
+    valid_prev = "a" * 64
+    valid_next = "b" * 64
+    valid_parent = "c" * 64
+
+    lin = ChunkLineage(
+        source_hash="s1",
+        chunk_hash="c1",
+        parent_chunk_id=valid_parent,
+        previous_chunk_id=valid_prev,
+        next_chunk_id=valid_next,
+        sequence_index=2,
+    )
+    assert lin.previous_chunk_id == valid_prev
+    assert lin.next_chunk_id == valid_next
+
+    # Legacy dict without previous_chunk_id / next_chunk_id / location deserializes safely
+    legacy_lin = ChunkLineage.from_dict({"source_hash": "s1", "chunk_hash": "c1", "parent_chunk_id": valid_parent})
+    assert legacy_lin.previous_chunk_id is None
+    assert legacy_lin.next_chunk_id is None
+    assert legacy_lin.sequence_index == 0
+    assert legacy_lin.location is None
+
+    # Invalid non-hex previous_chunk_id or next_chunk_id must fail validation
+    with pytest.raises(InvalidSchemaError, match="ChunkLineage.previous_chunk_id"):
+        ChunkLineage(previous_chunk_id="not-valid-hex!")
+    with pytest.raises(InvalidSchemaError, match="ChunkLineage.next_chunk_id"):
+        ChunkLineage(next_chunk_id="bad_id_xyz")
+
+    # SourceLocation domain validation must remain strict (xlsx sheet OK; pdf+section invalid)
+    xlsx_loc = SourceLocation(location_type="xlsx", path="/uploads/book.xlsx", sheet="Sheet 1")
+    assert xlsx_loc.sheet == "Sheet 1"
+    with pytest.raises(InvalidSchemaError):
+        SourceLocation(location_type="pdf", page=1, section="Disallowed Section")

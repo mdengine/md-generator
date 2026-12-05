@@ -16,6 +16,7 @@ from md_generator.context.citation import (
 from md_generator.context.expander import (
     ContextExpander,
     ContextExpanderConfig,
+    ContextExpansionDiagnostics,
     ParentExpansionMode,
 )
 from md_generator.context.manager import (
@@ -37,6 +38,7 @@ __all__ = [
     # Context Expansion
     "ContextExpander",
     "ContextExpanderConfig",
+    "ContextExpansionDiagnostics",
     "ParentExpansionMode",
     # Context Assembly
     "AssembledContext",

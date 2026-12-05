@@ -192,6 +192,107 @@ class PromptContextBuilder:
 
         return list(best_by_key.values()) + unkeyed_documents
 
+    @staticmethod
+    def _find_suffix_prefix_overlap(text_a: str, text_b: str, min_chars: int = 24) -> int:
+        """Finds exact word-aligned suffix-of-text_a == prefix-of-text_b length."""
+        if not text_a or not text_b or len(text_a) < min_chars or len(text_b) < min_chars:
+            return 0
+        max_len = min(len(text_a), len(text_b), 800)
+        for length in range(max_len, min_chars - 1, -1):
+            suffix = text_a[-length:]
+            if text_b.startswith(suffix):
+                # Prefer clean boundary at start of overlap and end of suffix
+                if length == len(text_a) or text_a[-length - 1].isspace():
+                    return length
+        return 0
+
+    def deduplicate_source_spans(self, documents: List[Any]) -> Tuple[List[Any], int]:
+        """Conservatively deduplicates redundant parent-child echoes and sequential overlaps."""
+        if not documents:
+            return [], 0
+
+        deduped_count = 0
+        # 1. Parent-child redundancy suppression (never dropping primary higher-scored chunks):
+        #    - If a lower-scored document_root repeats text from higher-scored specific chunks, drop it.
+        #    - If a lower-scored child chunk is 100% verbatim inside a higher-scored parent chunk, drop it.
+        by_cid: Dict[str, Any] = {}
+        max_specific_score_by_doc: Dict[str, float] = {}
+        for d in documents:
+            m = getattr(d, "metadata", {}) or {}
+            cid = str(m.get("chunk_id") or "")
+            did = str(m.get("document_id") or "")
+            score = extract_and_validate_score(d)
+            if cid:
+                by_cid[cid] = d
+            is_root = m.get("chunk_type") == "document_root" or m.get("semantic_key") == "document:root"
+            if did and not is_root:
+                max_specific_score_by_doc[did] = max(max_specific_score_by_doc.get(did, -1.0), score)
+
+        dropped_ids: set = set()
+        for d in documents:
+            m = getattr(d, "metadata", {}) or {}
+            cid = str(m.get("chunk_id") or "")
+            did = str(m.get("document_id") or "")
+            score = extract_and_validate_score(d)
+            is_root = m.get("chunk_type") == "document_root" or m.get("semantic_key") == "document:root"
+            if is_root and did in max_specific_score_by_doc and score <= max_specific_score_by_doc[did] and cid:
+                dropped_ids.add(cid)
+                deduped_count += 1
+                continue
+
+            pid = str(m.get("parent_chunk_id") or "")
+            if pid and pid in by_cid and pid not in dropped_ids:
+                p_doc = by_cid[pid]
+                p_score = extract_and_validate_score(p_doc)
+                p_text = getattr(p_doc, "page_content", "") or ""
+                c_text = getattr(d, "page_content", "") or ""
+                c_norm = " ".join(c_text.split())
+                p_norm = " ".join(p_text.split())
+                if score < p_score and c_norm and c_norm in p_norm and cid:
+                    dropped_ids.add(cid)
+                    deduped_count += 1
+
+        # 2. Sequential suffix/prefix trimming only within same (document_id, version, scope).
+        by_scope: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        for d in documents:
+            m = getattr(d, "metadata", {}) or {}
+            cid = str(m.get("chunk_id") or "")
+            if cid in dropped_ids:
+                continue
+            did = str(m.get("document_id") or "")
+            dver = str(m.get("document_version") or "")
+            parent_id = str(m.get("parent_chunk_id") or "")
+            sec_path = ">".join(str(x) for x in (m.get("section_path") or []) if x)
+            scope_key = parent_id or sec_path
+            if did and scope_key and cid:
+                by_scope.setdefault((did, dver, scope_key), {})[cid] = d
+
+        for scope_map in by_scope.values():
+            for cid, d in list(scope_map.items()):
+                if cid in dropped_ids:
+                    continue
+                m = getattr(d, "metadata", {}) or {}
+                prev_cid = str(m.get("previous_chunk_id") or "")
+                if prev_cid and prev_cid in scope_map and prev_cid not in dropped_ids:
+                    prev_doc = scope_map[prev_cid]
+                    txt_a = getattr(prev_doc, "page_content", "") or ""
+                    txt_b = getattr(d, "page_content", "") or ""
+                    overlap_len = self._find_suffix_prefix_overlap(txt_a, txt_b)
+                    if overlap_len > 0:
+                        trimmed = txt_b[overlap_len:].lstrip()
+                        if trimmed:
+                            d.page_content = trimmed
+                            deduped_count += 1
+                        else:
+                            dropped_ids.add(cid)
+                            deduped_count += 1
+
+        result = [
+            d for d in documents
+            if str((getattr(d, "metadata", {}) or {}).get("chunk_id") or "") not in dropped_ids
+        ]
+        return result, deduped_count
+
     def order_documents(self, documents: List[Any]) -> List[Any]:
         """Orders documents using deterministic 6-level sort rule:
         1. score descending (higher similarity first)

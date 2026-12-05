@@ -51,10 +51,12 @@ class ChatManager:
         local_llm_provider: Optional[LocalLLMChatProvider] = None,
         enterprise_provider: Optional[EnterpriseChatProvider] = None,
         default_mode: ExecutionMode = ExecutionMode.EXTRACTIVE,
+        chunk_store: Optional[Any] = None,
     ) -> None:
         self.session_store = session_store or InMemorySessionStore()
         self.retriever = retriever
-        self.context_manager = context_manager or ContextManager()
+        self.context_manager = context_manager or ContextManager(chunk_store=chunk_store)
+        self.chunk_store = chunk_store if chunk_store is not None else getattr(self.context_manager, "chunk_store", None)
         self.conversation_memory = conversation_memory or ConversationMemory()
         self.conversation_pruner = conversation_pruner or ConversationPruner()
 
@@ -137,18 +139,24 @@ class ChatManager:
                 except Exception as e:
                     warnings.append(f"Hybrid retrieval encountered an issue: {e}")
 
-            # Step 5: Context Assembly & Token Budgeting
+            # Step 5: Prune History & Reserve Budget Before Context Assembly
+            pruned_history = self.conversation_pruner.prune_history(session.messages)
+            history_tokens = sum(max(1, len((getattr(m, "content", "") or "").split())) for m in pruned_history)
+            sys_tokens = len((request.system_instructions or "").split())
+            reserved_tokens = min(max(0, request.max_tokens // 2), history_tokens + sys_tokens)
+
+            # Step 6: Context Assembly & Token Budgeting (with wired chunk_store)
             assembled_context = self.context_manager.assemble_context(
                 retrieved_items=retrieved_chunks,
                 tenant_id=clean_tenant,
                 allowed_document_ids=request.document_ids,
+                allowed_acls=getattr(request, "allowed_acls", None),
                 max_tokens=request.max_tokens,
+                reserved_tokens=reserved_tokens,
                 expand_context=True,
+                chunk_store=self.chunk_store,
                 append_references=False,
             )
-
-            # Step 6: Prune History for Prompt Synthesis
-            pruned_history = self.conversation_pruner.prune_history(session.messages)
 
             # Step 7: Execution Mode Selection & Provider Invocation
             mode = request.mode or self.default_mode

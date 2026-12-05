@@ -296,3 +296,65 @@ def test_chunker_registry_integration():
     assert isinstance(registry.resolve("openapi"), OpenAPIChunker)
     assert isinstance(registry.resolve("abap"), SAPChunker)
     assert isinstance(registry.resolve("sql"), DBChunker)
+    assert isinstance(registry.resolve("xlsx"), ContextualDocumentChunker)
+    assert isinstance(registry.resolve("doc.xlsx"), ContextualDocumentChunker)
+
+
+def test_sequential_previous_next_lineage_within_document():
+    content = (
+        "## Page 1\n"
+        + " ".join([f"Alpha sentence {i} explains system telemetry." for i in range(45)])
+        + "\n\n## Page 2\n"
+        + " ".join([f"Beta sentence {i} explains fault recovery." for i in range(45)])
+    )
+    doc = _make_doc(content, source_type="doc.pdf", source_uri="file:///c:/docs/multi.pdf")
+    chunker = ContextualDocumentChunker(DocumentChunkerConfig(chunk_size=100, overlap_pct=0.15))
+    chunks = chunker.chunk_document(doc)
+
+    # Root has no siblings
+    root = chunks[0]
+    assert root.lineage.parent_chunk_id is None
+    assert root.lineage.previous_chunk_id is None
+    assert root.lineage.next_chunk_id is None
+
+    # Unit chunks (Page 1 <-> Page 2)
+    unit_chunks = [c for c in chunks if c.lineage.parent_chunk_id == root.chunk_id]
+    assert len(unit_chunks) == 2
+    assert unit_chunks[0].lineage.previous_chunk_id is None
+    assert unit_chunks[0].lineage.next_chunk_id == unit_chunks[1].chunk_id
+    assert unit_chunks[1].lineage.previous_chunk_id == unit_chunks[0].chunk_id
+    assert unit_chunks[1].lineage.next_chunk_id is None
+
+    # Child chunks form an unbroken sequential chain within this document
+    child_chunks = [c for c in chunks if c.lineage.parent_chunk_id in {u.chunk_id for u in unit_chunks}]
+    assert len(child_chunks) >= 3
+    for i, c in enumerate(child_chunks):
+        c.validate()
+        expected_prev = child_chunks[i - 1].chunk_id if i > 0 else None
+        expected_next = child_chunks[i + 1].chunk_id if i + 1 < len(child_chunks) else None
+        assert c.lineage.previous_chunk_id == expected_prev
+        assert c.lineage.next_chunk_id == expected_next
+
+
+def test_xlsx_sheet_chunking():
+    content = (
+        "# Spreadsheet: metrics.xlsx\n\n"
+        "## Sheet 1\n\n| Service | Latency |\n|---|---|\n| Auth | 12ms |\n\n"
+        "## Sheet 2\n\n| Region | Uptime |\n|---|---|\n| US-East | 99.99% |\n"
+    )
+    doc = _make_doc(content, source_type="doc.xlsx", source_uri="file:///c:/sheets/metrics.xlsx")
+    chunker = ContextualDocumentChunker()
+    chunks = chunker.chunk_document(doc)
+
+    sheet_chunks = [
+        c for c in chunks
+        if c.lineage and c.lineage.location and c.lineage.location.location_type == "xlsx" and c.lineage.location.sheet
+    ]
+    assert len(sheet_chunks) >= 2
+    sheets = {c.lineage.location.sheet for c in sheet_chunks}
+    assert "Sheet 1" in sheets
+    assert "Sheet 2" in sheets
+    for sc in sheet_chunks:
+        sc.validate()
+        assert sc.lineage.location.page is None
+        assert sc.lineage.location.slide is None

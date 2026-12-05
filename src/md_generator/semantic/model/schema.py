@@ -6,6 +6,7 @@ Phase 0A Implementation: Framework-neutral domain contracts, schema validation,
 and deterministic canonical serialization.
 """
 
+import copy
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List, Optional, Set
 import json
@@ -211,6 +212,26 @@ class CanonicalMetadata:
     symbol_name: Optional[str] = None
     trace_id: Optional[str] = None
     security_classification: str = "internal"
+    # Phase 2 inherited document, structural, and chunk metadata (backward compatible)
+    document_id: Optional[str] = None
+    tenant_id: Optional[str] = None
+    filename: Optional[str] = None
+    document_title: Optional[str] = None
+    document_version: Optional[str] = None
+    ingestion_timestamp: Optional[float] = None
+    acl: List[str] = field(default_factory=list)
+    section_title: Optional[str] = None
+    section_path: List[str] = field(default_factory=list)
+    heading_level: Optional[int] = None
+    table_id: Optional[str] = None
+    figure_id: Optional[str] = None
+    caption: Optional[str] = None
+    chunk_type: Optional[str] = None
+    semantic_key: Optional[str] = None
+    content_hash: Optional[str] = None
+    token_count: Optional[int] = None
+    extraction_method: Optional[str] = None
+    ocr_metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.validate()
@@ -218,9 +239,35 @@ class CanonicalMetadata:
     def validate(self) -> None:
         if not isinstance(self.system, str) or not isinstance(self.domain, str):
             raise InvalidSchemaError("Metadata string fields must be valid strings.")
+        if self.acl is not None and not isinstance(self.acl, list):
+            raise InvalidSchemaError("Metadata acl must be a list.")
+        if self.section_path is not None and not isinstance(self.section_path, list):
+            raise InvalidSchemaError("Metadata section_path must be a list.")
+        if self.ocr_metadata is not None and not isinstance(self.ocr_metadata, dict):
+            raise InvalidSchemaError("Metadata ocr_metadata must be a dictionary.")
+
+    def derive_child(self, **overrides: Any) -> CanonicalMetadata:
+        """Creates an isolated per-chunk copy inheriting immutable identity/ACL fields."""
+        immutable_fields = {"document_id", "tenant_id", "acl", "security_classification"}
+        data = copy.deepcopy(asdict(self))
+        for k, v in overrides.items():
+            if k in immutable_fields:
+                existing = data.get(k)
+                if existing not in (None, "", [], "internal"):
+                    continue
+            if k in data:
+                data[k] = copy.deepcopy(v)
+        return CanonicalMetadata(**data)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        result: Dict[str, Any] = {}
+        for k, v in asdict(self).items():
+            if v is None:
+                continue
+            if k in ("acl", "section_path", "ocr_metadata") and not v:
+                continue
+            result[k] = v
+        return result
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> CanonicalMetadata:
@@ -228,8 +275,15 @@ class CanonicalMetadata:
             raise InvalidSchemaError("Input to from_dict must be a dictionary.")
         allowed = set(cls.__dataclass_fields__.keys())
         _check_no_unknown_fields(data, allowed, "CanonicalMetadata")
+        data_copy = dict(data)
+        if "acl" in data_copy and data_copy["acl"] is None:
+            data_copy["acl"] = []
+        if "section_path" in data_copy and data_copy["section_path"] is None:
+            data_copy["section_path"] = []
+        if "ocr_metadata" in data_copy and data_copy["ocr_metadata"] is None:
+            data_copy["ocr_metadata"] = {}
         try:
-            return cls(**data)
+            return cls(**data_copy)
         except (TypeError, ValueError) as e:
             raise InvalidSchemaError(f"Failed to instantiate CanonicalMetadata: {e}") from e
 
@@ -269,6 +323,8 @@ class ChunkLineage:
     source_hash: str = ""
     chunk_hash: str = ""
     parent_chunk_id: Optional[str] = None
+    previous_chunk_id: Optional[str] = None
+    next_chunk_id: Optional[str] = None
     sequence_index: int = 0
     location: Optional[SourceLocation] = None
 
@@ -278,6 +334,10 @@ class ChunkLineage:
     def validate(self) -> None:
         if self.parent_chunk_id:
             _validate_hex_id(self.parent_chunk_id, "ChunkLineage.parent_chunk_id", exact_length=False)
+        if self.previous_chunk_id:
+            _validate_hex_id(self.previous_chunk_id, "ChunkLineage.previous_chunk_id", exact_length=False)
+        if self.next_chunk_id:
+            _validate_hex_id(self.next_chunk_id, "ChunkLineage.next_chunk_id", exact_length=False)
         if self.location:
             self.location.validate()
 
@@ -430,6 +490,7 @@ class SemanticChunk:
     relationships: List[Relationship] = field(default_factory=list)
     lineage: Optional[ChunkLineage] = None
     security: Optional[SecurityMetadata] = None
+    embedding_text: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -441,6 +502,8 @@ class SemanticChunk:
             )
         _validate_hex_id(self.chunk_id, "SemanticChunk.chunk_id", exact_length=True)
         _validate_hex_id(self.document_id, "SemanticChunk.document_id", exact_length=True)
+        if self.embedding_text is not None and not isinstance(self.embedding_text, str):
+            raise InvalidSchemaError("SemanticChunk.embedding_text must be a string or None.")
         if self.metadata:
             self.metadata.validate()
         for e in self.entities:
@@ -453,7 +516,7 @@ class SemanticChunk:
             self.security.validate()
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "schema_version": self.schema_version,
             "chunk_id": self.chunk_id,
             "document_id": self.document_id,
@@ -464,6 +527,9 @@ class SemanticChunk:
             "lineage": self.lineage.to_dict() if self.lineage else None,
             "security": self.security.to_dict() if self.security else None,
         }
+        if self.embedding_text is not None:
+            d["embedding_text"] = self.embedding_text
+        return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> SemanticChunk:
@@ -489,6 +555,7 @@ class SemanticChunk:
                 relationships=relationships,
                 lineage=lineage,
                 security=security,
+                embedding_text=data.get("embedding_text"),
             )
             return chunk
         except InvalidSchemaError:

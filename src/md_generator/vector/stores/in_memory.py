@@ -167,6 +167,9 @@ class InMemoryVectorStore(BaseVectorStore):
                     parent_chunk_id=rec.parent_chunk_id,
                     source_location=rec.source_location,
                     payload=rec.payload,
+                    previous_chunk_id=rec.previous_chunk_id,
+                    next_chunk_id=rec.next_chunk_id,
+                    embedding_text=rec.embedding_text,
                 )
             )
 

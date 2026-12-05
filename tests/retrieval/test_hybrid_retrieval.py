@@ -316,3 +316,61 @@ def test_langchain_invoke_compatibility():
     assert hasattr(doc, "metadata")
     assert doc.metadata["tenant_id"] == tenant
     assert doc.metadata["score"] > 0.0
+
+
+def test_hybrid_retrieval_forwards_lineage_and_filters_locations():
+    from md_generator.semantic.model.schema import SourceLocation
+
+    tenant = "tenant_lineage_loc"
+    p384 = MockEmbeddingProvider(dimension=384)
+    v_store = InMemoryVectorStore()
+    v_store.initialize_collection(CollectionConfig(collection_name="col_lin", dimension=384))
+
+    parent_id = "p" * 64
+    prev_id = "a" * 64
+    next_id = "b" * 64
+    t1 = "Optical transponder diagnostics on page two."
+    t2 = "Edge gateway architecture slide one overview."
+    v1, v2 = p384.embed_texts([t1, t2])
+
+    loc_pdf = SourceLocation(location_type="pdf", path="/uploads/manual.pdf", uri="/uploads/manual.pdf", page=2)
+    loc_pptx = SourceLocation(location_type="pptx", path="/uploads/deck.pptx", uri="/uploads/deck.pptx", slide=1)
+
+    v_store.upsert_records([
+        EmbeddingRecord(
+            embedding_id="e_pdf", chunk_id="c_pdf", document_id="doc_pdf", vector=v1, dimension=384,
+            provider_name="mock", model_name="mock", model_version="1.0", sanitized_content=t1,
+            semantic_key="k1", tenant_id=tenant, parent_chunk_id=parent_id, source_location=loc_pdf,
+            payload={"document_id": "doc_pdf"}, previous_chunk_id=prev_id, next_chunk_id=next_id,
+        ),
+        EmbeddingRecord(
+            embedding_id="e_pptx", chunk_id="c_pptx", document_id="doc_pptx", vector=v2, dimension=384,
+            provider_name="mock", model_name="mock", model_version="1.0", sanitized_content=t2,
+            semantic_key="k2", tenant_id=tenant, source_location=loc_pptx,
+            payload={"document_id": "doc_pptx"},
+        ),
+    ], tenant_id=tenant)
+
+    bm25 = BM25Index()
+    bm25.add_document("c_pdf", t1, tenant_id=tenant, metadata={"document_id": "doc_pdf", "source_location": loc_pdf.to_dict()})
+    bm25.add_document("c_pptx", t2, tenant_id=tenant, metadata={"document_id": "doc_pptx", "source_location": loc_pptx.to_dict()})
+
+    retriever = EnterpriseHybridRetriever(
+        vector_store=v_store,
+        embedding_provider=p384,
+        tenant_id=tenant,
+        bm25_index=bm25,
+    )
+
+    pdf_res = retriever.retrieve("transponder diagnostics", filters=HybridSearchFilter(location_types={"pdf"}, pages={2}))
+    assert len(pdf_res) == 1
+    assert pdf_res[0].chunk_id == "c_pdf"
+    assert pdf_res[0].metadata["parent_chunk_id"] == parent_id
+    assert pdf_res[0].metadata["previous_chunk_id"] == prev_id
+    assert pdf_res[0].metadata["next_chunk_id"] == next_id
+    assert pdf_res[0].metadata["source_location"]["page"] == 2
+
+    pptx_res = retriever.retrieve("gateway architecture", filters=HybridSearchFilter(location_types={"pptx"}, slides={1}))
+    assert len(pptx_res) == 1
+    assert pptx_res[0].chunk_id == "c_pptx"
+    assert pptx_res[0].metadata["source_location"]["slide"] == 1

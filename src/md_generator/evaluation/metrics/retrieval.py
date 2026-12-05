@@ -135,6 +135,27 @@ def context_recall(retrieved_text: str, expected_passages: Sequence[str]) -> flo
     return matched / max(1, len(expected_passages))
 
 
+def duplicate_context_ratio(retrieved_context: str, shingle_size: int = 6) -> float:
+    """Computes fraction of repeated word shingles in assembled context (0.0 = no duplicates)."""
+    if not retrieved_context or not isinstance(retrieved_context, str):
+        return 0.0
+    # Strip citation headers before scanning content overlap
+    cleaned_lines = [ln for ln in retrieved_context.splitlines() if not ln.strip().startswith("--- [Source:")]
+    words = " ".join(cleaned_lines).lower().split()
+    if len(words) < shingle_size:
+        return 0.0
+    total = len(words) - shingle_size + 1
+    seen = set()
+    dups = 0
+    for i in range(total):
+        sh = tuple(words[i: i + shingle_size])
+        if sh in seen:
+            dups += 1
+        else:
+            seen.add(sh)
+    return round(dups / max(1, total), 4)
+
+
 def compute_all_retrieval_metrics(
     retrieved_chunk_ids: Sequence[str],
     expected_chunk_ids: Sequence[str],
@@ -155,6 +176,9 @@ def compute_all_retrieval_metrics(
     metrics["mrr"] = reciprocal_rank(retrieved_chunk_ids, relevant_set)
     metrics["map"] = average_precision(retrieved_chunk_ids, relevant_set)
     metrics["context_precision"] = context_precision(retrieved_chunk_ids, relevant_set)
+
+    if retrieved_context_text is not None:
+        metrics["duplicate_context_ratio"] = duplicate_context_ratio(retrieved_context_text)
 
     if expected_passages is not None and retrieved_context_text is not None:
         metrics["context_recall"] = context_recall(retrieved_context_text, expected_passages)

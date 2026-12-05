@@ -66,14 +66,27 @@ def citation_recall(
     return round(matched / len(expected_citations), 4)
 
 
+def unsupported_citation_rate(
+    generated_answer: str,
+    available_citations_count: int,
+) -> float:
+    """Computes fraction of cited indices outside [1..available_citations_count]."""
+    cited = extract_citation_indices(generated_answer)
+    if not cited:
+        return 0.0
+    unsupported = sum(1 for idx in cited if not (1 <= idx <= available_citations_count))
+    return round(unsupported / len(cited), 4)
+
+
 def compute_all_citation_metrics(
     generated_answer: str,
     available_citations_count: int,
     expected_citations: Optional[Sequence[str]] = None,
 ) -> Dict[str, float]:
-    """Aggregates citation precision and recall metrics."""
+    """Aggregates citation precision, unsupported rate, and recall metrics."""
     metrics: Dict[str, float] = {
         "citation_precision": citation_precision(generated_answer, available_citations_count),
+        "unsupported_citation_rate": unsupported_citation_rate(generated_answer, available_citations_count),
     }
 
     if expected_citations is not None:

@@ -11,6 +11,7 @@ from md_generator.evaluation.metrics.retrieval import (
     ndcg_at_k,
     context_precision,
     context_recall,
+    duplicate_context_ratio,
     compute_all_retrieval_metrics,
 )
 from md_generator.evaluation.metrics.answer import (
@@ -25,6 +26,7 @@ from md_generator.evaluation.metrics.citation import (
     extract_citation_indices,
     citation_precision,
     citation_recall,
+    unsupported_citation_rate,
     compute_all_citation_metrics,
 )
 
@@ -37,6 +39,7 @@ __all__ = [
     "ndcg_at_k",
     "context_precision",
     "context_recall",
+    "duplicate_context_ratio",
     "compute_all_retrieval_metrics",
     "faithfulness_score",
     "answer_relevance",
@@ -47,5 +50,6 @@ __all__ = [
     "extract_citation_indices",
     "citation_precision",
     "citation_recall",
+    "unsupported_citation_rate",
     "compute_all_citation_metrics",
 ]

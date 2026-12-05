@@ -212,6 +212,10 @@ class EnterpriseHybridRetriever:
                     meta["source_location"] = v_obj.source_location.to_dict()
                 if getattr(v_obj, "parent_chunk_id", None):
                     meta["parent_chunk_id"] = v_obj.parent_chunk_id
+                if getattr(v_obj, "previous_chunk_id", None):
+                    meta["previous_chunk_id"] = v_obj.previous_chunk_id
+                if getattr(v_obj, "next_chunk_id", None):
+                    meta["next_chunk_id"] = v_obj.next_chunk_id
             elif in_b:
                 b_info = b_candidates[cid][0]
                 content = b_info.get("text", "")
@@ -272,7 +276,7 @@ class EnterpriseHybridRetriever:
         return fused_candidates
 
     def _deduplicate_candidates(self, candidates: List[ScoredHybridResult]) -> List[ScoredHybridResult]:
-        """Suppress near-identical overlapping chunks from the same document."""
+        """Suppress near-identical overlapping peer chunks while preserving parent-child pairs."""
         deduped: List[ScoredHybridResult] = []
         candidates_sorted = sorted(candidates, key=lambda r: -r.hybrid_score)
 
@@ -282,10 +286,16 @@ class EnterpriseHybridRetriever:
                 deduped.append(cand)
                 continue
 
+            cand_parent = cand.metadata.get("parent_chunk_id")
             is_duplicate = False
             for accepted in deduped:
                 # Only compare chunks belonging to the same document
                 if cand.metadata.get("document_id") == accepted.metadata.get("document_id"):
+                    acc_parent = accepted.metadata.get("parent_chunk_id")
+                    # Preserve direct parent-child pairs so independently relevant child
+                    # hits are not discarded solely due to subset overlap with their parent.
+                    if cand_parent == accepted.chunk_id or acc_parent == cand.chunk_id:
+                        continue
                     acc_tokens = set(tokenize(accepted.content, filter_stopwords=True))
                     if acc_tokens:
                         intersection = cand_tokens.intersection(acc_tokens)

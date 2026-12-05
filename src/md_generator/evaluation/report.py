@@ -46,20 +46,24 @@ class EvaluationReporter:
             "| :--- | :--- | :---: | :--- |",
         ])
 
-        # Retrieval metrics
-        retrieval_keys = ["mrr", "map", "context_precision", "context_recall", "ndcg@3", "ndcg@5", "hit_rate@1", "precision@1", "recall@3"]
+        # Retrieval & Context metrics
+        retrieval_keys = [
+            "mrr", "map", "context_precision", "context_recall",
+            "ndcg@3", "ndcg@5", "hit_rate@1", "precision@1", "recall@3",
+            "duplicate_context_ratio", "context_token_count", "context_expansion_success_rate",
+        ]
         for k in retrieval_keys:
             if k in run.aggregate_metrics:
-                lines.append(f"| Retrieval | `{k}` | **{run.aggregate_metrics[k]:.4f}** | Higher is better (Max 1.0) |")
+                lines.append(f"| Retrieval | `{k}` | **{run.aggregate_metrics[k]:.4f}** | Context & ranking metric |")
 
         # Answer metrics
-        answer_keys = ["faithfulness", "answer_relevance", "evidence_coverage", "context_utilization", "semantic_similarity"]
+        answer_keys = ["faithfulness", "answer_relevance", "evidence_coverage", "context_utilization", "semantic_similarity", "abstention_accuracy"]
         for k in answer_keys:
             if k in run.aggregate_metrics:
                 lines.append(f"| Answer Quality | `{k}` | **{run.aggregate_metrics[k]:.4f}** | Higher is better (Max 1.0) |")
 
         # Citation metrics
-        citation_keys = ["citation_precision", "citation_recall"]
+        citation_keys = ["citation_precision", "citation_recall", "unsupported_citation_rate"]
         for k in citation_keys:
             if k in run.aggregate_metrics:
                 lines.append(f"| Citations | `{k}` | **{run.aggregate_metrics[k]:.4f}** | Higher is better (Max 1.0) |")

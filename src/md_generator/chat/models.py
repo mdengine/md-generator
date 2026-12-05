@@ -132,6 +132,7 @@ class ChatTurnRequest:
     user_id: str = "default_user"
     mode: ExecutionMode = ExecutionMode.EXTRACTIVE
     document_ids: Optional[Set[str]] = None
+    allowed_acls: Optional[Set[str]] = None
     top_k: int = 5
     max_tokens: int = 4000
     system_instructions: Optional[str] = None

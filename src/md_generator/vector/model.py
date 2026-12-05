@@ -73,6 +73,9 @@ class EmbeddingRecord:
     parent_chunk_id: Optional[str] = None
     source_location: Optional[SourceLocation] = None
     payload: Dict[str, Any] = field(default_factory=dict)
+    previous_chunk_id: Optional[str] = None
+    next_chunk_id: Optional[str] = None
+    embedding_text: Optional[str] = None
 
     def __post_init__(self) -> None:
         validate_vector(self.vector, self.dimension)
@@ -90,6 +93,9 @@ class VectorQueryResult:
     parent_chunk_id: Optional[str] = None
     source_location: Optional[SourceLocation] = None
     payload: Dict[str, Any] = field(default_factory=dict)
+    previous_chunk_id: Optional[str] = None
+    next_chunk_id: Optional[str] = None
+    embedding_text: Optional[str] = None
 
 
 @dataclass
